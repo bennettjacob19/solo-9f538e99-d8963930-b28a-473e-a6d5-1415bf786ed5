@@ -123,6 +123,75 @@ class BatchIn(BaseModel):
     )
 
 
+class CorrectionIn(BaseModel):
+    model_config = ConfigDict(
+        extra="ignore",
+        populate_by_name=True,
+        json_schema_extra={
+            "examples": [
+                {"summary": "提交状态更正（已提交）", "value": {"status": "rolled_back"}},
+                {
+                    "summary": "同值提交：不触发重取",
+                    "value": {"status": "success", "note": "重报一次，值未变"},
+                },
+                {
+                    "summary": "回滚本次更正（不留任何状态/序号变化）",
+                    "value": {"status": "rolled_back", "commit": False},
+                },
+            ]
+        },
+    )
+
+    status: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        validation_alias=AliasChoices("status", "new_status", "to_status"),
+        description="更正后的部署状态；与当前值相同视为同值提交。",
+    )
+    commit: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("commit", "committed"),
+        description="false 表示提交后立即回滚（等价 rollback），不改变任何状态。",
+    )
+    rollback: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("rollback", "abort"),
+        description="true 是 commit=false 的别名：执行更新后回滚。",
+    )
+    note: str | None = Field(
+        default=None,
+        max_length=500,
+        validation_alias=AliasChoices("note", "reason", "comment"),
+        description="可选备注，仅写入更正流水。",
+    )
+
+    def will_rollback(self) -> bool:
+        return bool(self.rollback) or not bool(self.commit)
+
+
+class CorrectionBatchItem(CorrectionIn):
+    deployment_id: int = Field(
+        ...,
+        ge=1,
+        validation_alias=AliasChoices(
+            "deployment_id", "deploy_id", "record_id", "id"
+        ),
+        description="部署记录编号。",
+    )
+
+
+class CorrectionBatchIn(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    corrections: list[CorrectionBatchItem] = Field(
+        ...,
+        min_length=1,
+        max_length=20,
+        description="按部署记录编号逐条更正，按给定顺序提交。",
+    )
+
+
 class BindingUpsert(BaseModel):
     model_config = ConfigDict(
         extra="ignore",

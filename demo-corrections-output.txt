@@ -1,0 +1,60 @@
+server ready at http://127.0.0.1:8000
+
+=== 1. prepare bindings (in-scope range template + out-of-scope others) ===
+  [PASS] /docs exposes /api/deployments/{deployment_id}/status
+  [PASS] /docs exposes /api/deployments/corrections
+  [PASS] /docs exposes /api/batches/{batch_id}/verify
+
+=== 2. completed batch with mixed scope ===
+  [PASS] batch completed
+  batch_id=a903d20a7769 fetch_baseline_seq=[32, 32, 32, 32, 32]
+  [PASS] verify returns 200
+  [PASS] nothing to refetch before any correction
+  [PASS] query #0 (2026 range) in scope
+  [PASS] query #1 (endpoints only in 2027) not covered
+  [PASS] query #2 (same 2026 range) in scope
+  [PASS] query #3/#4 (service/date templates) out of scope
+
+=== 3. committed correction inside the range ===
+  corrected record #24 success -> rolled_back seq=33
+  [PASS] correction committed and effective
+  [PASS] correction did not walk batches or use PREPARE budget
+  [PASS] in-scope queries #0 and #2 need refetch
+  [PASS] out-of-scope queries are not refetched
+  [PASS] no query was rerun
+  [PASS] no deployment rows or ledger read
+  [PASS] delivery: refetch lists exactly the in-scope query indices
+  [PASS] delivery: out-of-scope query #3 ships original rows
+  [PASS] delivery: out-of-scope query #4 ships original rows
+  [PASS] query #0 probes within the 20-key cap
+  [PASS] probe accounting includes misses
+
+=== 4. same-value submit and rollback do not trigger refetch ===
+  [PASS] same-value submit is a committed no-op
+  [PASS] rollback submission has no effect
+  [PASS] same-value/rollback add no refetch and leave the clock alone
+  [PASS] rollback left the stored status untouched
+  [PASS] ledger keeps committed + aborted attempts
+
+=== 5. change then revert still refetches (max_seq never decreases) ===
+  [PASS] second change back to the original status is effective
+  [PASS] queries #0/#2 still listed for refetch after revert
+  [PASS] stored status equals the fetched original
+
+=== 6. correction outside the range does not refetch ===
+  [PASS] one more committed correction elsewhere bumps state
+  [PASS] query #0 (2026-11-01..15) still refetches; query #2 same range too
+
+=== 7. correction committed while a fetch is in flight ===
+  [PASS] slow in-flight batch completed
+  [PASS] correction committed while the batch was running
+  [PASS] in-flight-batch correction is detected for its range query
+  [PASS] original batch receipt still readable by batch id
+
+=== 8. batch history and PREPARE budget untouched; verification is read-only ===
+  [PASS] batch history still lists the batches
+  [PASS] a 0-PREPARE batch still runs after corrections (budget/caches intact)
+  [PASS] both PostgreSQL connections alive after corrections
+
+============================================================
+ALL CORRECTION/VERIFICATION DEMO CHECKS PASSED

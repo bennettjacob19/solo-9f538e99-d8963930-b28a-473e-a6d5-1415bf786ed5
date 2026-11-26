@@ -6,6 +6,11 @@
 限额/时限判定 → 真实 PostgreSQL 取数 → 出错核对缓存」完整跑通，并提供
 `docker compose` 一键启动与 Swagger `/docs`。
 
+在此之上还实现了**部署状态更正 + 按批号核验**：在 `/docs` 按部署记录编号改状态
+（支持同值提交与回滚），完成后可凭批号核验——只对「原样使用内置日期区间模板、
+起止日均在 2026 年（含两端）」的查询，在同一已提交快照下用至多 20 个索引键判断
+取数后区间内是否有已提交改动；有则只列查询序号供重取，其余照发原结果。
+
 ---
 
 ## 1. 快速开始
@@ -37,14 +42,16 @@ pip install -r requirements-dev.txt   # 含 pgserver：用户态真实 PostgreSQ
 python scripts/serve_local.py
 #   API/Swagger: http://127.0.0.1:8000/docs
 
-# 另开一个终端，跑「同名改绑 + 限额批次」全流程实测脚本（33 项断言）
+# 另开一个终端，跑「同名改绑 + 限额批次」全流程实测脚本（34 项断言）
 python scripts/demo_http.py
+python scripts/demo_corrections.py   # 更正 + 按批号核验（39 项断言）
 ```
 
 也可以对任意已运行的实例（包括 compose 起的实例）运行：
 
 ```bash
 BASE_URL=http://localhost:8000 python scripts/demo_http.py
+BASE_URL=http://localhost:8000 python scripts/demo_corrections.py
 ```
 
 ### 跑测试
@@ -52,7 +59,7 @@ BASE_URL=http://localhost:8000 python scripts/demo_http.py
 ```bash
 pip install -r requirements-dev.txt
 pytest -q
-# 29 passed
+# 47 passed
 ```
 
 测试默认通过 `pgserver` 自动启动一个真实 PostgreSQL 16；若设置了
@@ -230,7 +237,77 @@ $$\sum_{k=0}^{n}\binom{n}{k}k!(n-k)!=(n+1)n!\le 9\cdot 40320=362\,880$$
 每天 4 个服务，含版本、环境、状态、部署时间、发布人），保证按服务/版本/日期
 筛选都有非空且可断言的结果（例如 `2026-11-10` 恰好 4 条）。
 
-### 4.5 HTTP 面（`app/main.py`、`app/routes.py`、`app/models.py`）
+### 4.5 部署状态更正 + 按批号核验（`app/corrections.py`、`app/verification.py`）
+
+#### 4.5.1 按部署记录编号更正状态
+
+`POST /api/deployments/{deployment_id}/status`（`/docs` 里可直接 Try it out），
+body 为 `{"status": "...", "note": "...", "commit": true}`。也支持按编号批量：
+`POST /api/deployments/corrections`，`{"corrections": [{"deployment_id": 24, "status": "rolled_back"}, ...]}`。
+更正流水可用 `GET /api/deployments/corrections?deployment_id=` 审计。
+
+三种提交语义：
+
+| 提交 | 状态变化 | 推进核验时钟 | 触发重取 |
+| --- | --- | --- | --- |
+| 改值提交 | 有 | 是（`seq` 自增） | 是 |
+| 同值提交 | 无 | 否（`effective=false`, `seq=null`） | 否 |
+| 回滚（`commit=false` / `rollback=true`） | 无 | 否 | 否 |
+
+回滚是 **真的执行 UPDATE 再回滚整个事务**，流水里保留一条 `committed=false`
+的尝试记录，但部署表、核验时钟、汇总索引全都不变。更正只走一条短命的管理连接，
+**不碰**两条取数长连接、不取批次锁、不消耗任何 PREPARE 限额、不遍历批次历史；
+原批次入口（`GET /api/batches/{id}`）和 PREPARE 限额都照常。
+
+#### 4.5.2 已完成批次可凭批号核验
+
+`GET /api/batches/{batch_id}/verify`。只有 `status=completed` 的批次可核验；
+其余状态返回 `verifiable=false, reason=batch_not_completed`。
+
+**覆盖范围**：只核验「原样使用内置 `deployments_between_dates` 模板、起止日均在
+2026 年（含两端）」的查询。判定会核对：
+
+- `template == "deployments_between_dates"`；
+- 快照 SQL 规范化后与模板 SQL **逐字相同**（用 `sql` 覆盖模板的不算）；
+- 参数名正是 `date_from`/`date_to`，参数可解析为日期；
+- 两端日期的年份都是 2026，且 `date_from <= date_to`。
+
+其余查询标 `in_scope=false` 并给出 `scope_reason`（`not_builtin_date_range_template`、
+`template_sql_overridden`、`endpoint_outside_2026`、`reversed_date_range` 等）。
+未覆盖的查询不参与更正判定，照发原结果。
+
+**单一已提交状态**：整次核验只用一条只读连接、一个
+`REPEATABLE READ, READ ONLY` 事务，先读时钟与失效标记，再读所有汇总键，
+所以同一次核验看到的是同一个已提交快照。
+
+**取数基线**：每条查询的真实 `EXECUTE` 现在跑在 `REPEATABLE READ` 事务里，
+并在**同一事务**中读一次核验时钟，结果里记为 `fetch_baseline_seq`。这就是
+「该条实际取数所见的数据库快照」。之后只要有一次已提交的改值更正 `seq` 大于它，
+就说明取数后区间内发生过状态变动。
+
+**只查索引、不重跑**：核验只读两个东西——全局失效标记 `marker:global` 与
+2026 年日期区间的汇总键 `agg:<level>:<pos>`（线段树，单日叶子在 `level=0`）。
+它 **不重跑原查询**、**不读 `deployments` 明细行**、**不读更正流水**（响应里
+`queries_rerun=0`、`deployment_rows_read=0`、`correction_ledger_rows_read=0`）。
+
+**每条最多 20 个键、未命中也计数**：先探 `marker:global` 作闸门；标记不新于
+基线时只花 1 个键直接照发。标记更新时，再探该查询区间在线段树上的规范覆盖——
+2026 年内任意闭区间最多 14 个键，加标记共 15 个，低于 20 的上限。请求了但库里
+不存在的键同样计入 `probe_count`（并计入 `probe_misses`）。
+
+**判定规则**：
+
+- 区间覆盖键中有 `max_seq > fetch_baseline_seq` → 该查询 `needs_refetch=true`，
+  只给出 `query_index`（`refetch_only`，原结果不随核验下发）；
+- 覆盖键都 `<= baseline` → 照发原结果（`publish_results` 里带完整
+  `original_result`），即使期间别处有过更正。
+- `max_seq` 单调不减，所以「先改后改回」仍会命中——即使当前状态已改回原值。
+- 同值提交与回滚不推进 `seq`，因此不触发重取。
+- 更正可在取数期间提交：基线取自取数事务的同一个快照，所以取数之后才提交的
+  更正一定让 `seq > baseline`，而**原批次回执**（`GET /api/batches/{id}`）
+  始终按批号可查、内容不变。
+
+### 4.6 HTTP 面（`app/main.py`、`app/routes.py`、`app/models.py`）
 
 - 规范入口前缀 `/api`，全部进入 `/docs`；同一路由器再无根前缀挂载一份作为别名，
   但用 `include_in_schema=False` 隐藏，避免 Swagger 重复。
@@ -245,9 +322,13 @@ GET      /api/bindings , POST/PUT /api/bindings
 GET      /api/templates
 POST     /api/batches , /api/batches/plan , /api/batches/submit
 GET      /api/batches , /api/batches/{id}
+GET      /api/batches/{id}/verify              # 按批号核验（只读、不重跑）
 GET      /api/cache , POST /api/cache/reconcile
 GET      /api/connections
-GET      /api/deployments?service=&version=&date=
+GET      /api/deployments?service=&version=&date=&status=
+POST     /api/deployments/{id}/status          # 更正一条部署状态
+POST     /api/deployments/corrections          # 按编号批量更正
+GET      /api/deployments/corrections?deployment_id=
 GET      /health , /docs , /openapi.json
 ```
 
@@ -263,7 +344,7 @@ Pydantic 2.14.4 / uvicorn 0.54.0；测试与本地演练通过 `pgserver 0.1.4`
 
 ```text
 $ pytest -q
-29 passed, 2 warnings in 1.90s
+47 passed, 2 warnings in 4.2s
 ```
 
 - `tests/test_planner.py`（10）：冷缓存 0 限额、最小 PREPARE 数、热缓存 0 限额、
@@ -275,6 +356,13 @@ $ pytest -q
   **限额拒绝且缓存逐字不变**、限额受理后 0 限额全命中、
   **每连接容量 2 的跨批 LRU 淘汰**、**执行出错停止 + sqlstate + 核对恢复**、
   超 8 条 422、**持锁时 409**、试算不动缓存、信封与根别名。
+- `tests/test_verification.py`（18）：区间覆盖键上限、核验覆盖范围（逐字模板 /
+  2026 端点 / 改过 SQL / 反序区间）、**已提交更正只重取受影响查询**、
+  **改动后改回仍重取**、**区间外更正不重取**、同值提交与回滚零影响、
+  **取数期间提交更正也能识别**、更正早于受理则成为基线、未知/未完成批次、
+  按编号批量更正、并发更正后汇总键与明细一致、**重建索引与在线维护一致**、
+  **取数事务内 EXECUTE 出错后可恢复**、**缺失核验表时干净降级（非 500）**、
+  核验不重跑/不读明细与流水/不动 PID。
 
 ### 5.2 同名改绑 + 限额批次真机演练
 
@@ -320,6 +408,39 @@ DEMO EXIT=0，33 项 [PASS]，0 失败
 另外验证了镜像启动命令本身：带 `DATABASE_URL` 直接执行 Dockerfile 的 CMD
 `uvicorn app.main:app --host 0.0.0.0 --port 8000` 可正常启动、`/health=ok`。
 
+### 5.3 更正 + 按批号核验真机演练（`scripts/demo_corrections.py`）
+
+```text
+$ python scripts/serve_local.py        # 内嵌 PG + uvicorn
+$ python scripts/demo_corrections.py
+=== 2. completed batch with mixed scope ===
+  [PASS] query #0 (2026 range) in scope
+  [PASS] query #1 (endpoints only in 2027) not covered
+  [PASS] query #2 (same 2026 range) in scope
+  [PASS] query #3/#4 (service/date templates) out of scope
+=== 3. committed correction inside the range ===
+  corrected record #24 success -> rolled_back seq=23
+  [PASS] in-scope queries #0 and #2 need refetch
+  [PASS] no query was rerun
+  [PASS] no deployment rows or ledger read
+  [PASS] delivery: out-of-scope query #3 ships original rows
+  [PASS] query #0 probes within the 20-key cap
+=== 4. same-value submit and rollback do not trigger refetch ===
+  [PASS] same-value/rollback add no refetch and leave the clock alone
+=== 5. change then revert still refetches (max_seq never decreases) ===
+  [PASS] queries #0/#2 still listed for refetch after revert
+=== 6. correction outside the range does not refetch ===
+=== 7. correction committed while a fetch is in flight ===
+  [PASS] original batch receipt still readable by batch id
+=== 8. batch history and PREPARE budget untouched; verification is read-only ===
+  [PASS] a 0-PREPARE batch still runs after corrections (budget/caches intact)
+...
+ALL CORRECTION/VERIFICATION DEMO CHECKS PASSED   # 39 项 [PASS]，0 失败
+```
+
+完整输出见 `demo-corrections-output.txt`。同一次运行中旧的
+`scripts/demo_http.py` 仍然 **ALL DEMO CHECKS PASSED**（34 项）。
+
 ---
 
 ## 6. 目录结构
@@ -333,14 +454,18 @@ app/
   templates.py   # 6 个按服务/版本/日期筛选的内置参数化 SQL
   sqlnorm.py     # $1 / :name / %(name)s -> 规范 $n，hash 与单语句校验
   planner.py     # 双连接 + LRU(2) 的精确枚举排程器（纯函数）
-  runtime.py     # 2 条 psycopg 连接、真实 PREPARE/EXECUTE、出错核对
+  runtime.py     # 2 条 psycopg 连接、真实 PREPARE/EXECUTE、出错核对、
+                 #   同一 REPEATABLE READ 事务内记下 fetch_baseline_seq
+  corrections.py # 部署状态更正（改值/同值/回滚）+ 核验时钟与汇总索引维护
+  verification.py# 核验覆盖范围、区间线段树键、只读单快照按批号核验
   seed.py        # deployments 建表 + 84 条内置部署记录
   store.py       # 内存批次记录
   config.py      # 环境变量配置
-tests/           # 29 个 pytest（planner 单测 + 真实 PG 的 HTTP E2E）
+tests/           # 47 个 pytest（planner 单测 + 真实 PG 的 HTTP E2E + 核验）
 scripts/
-  serve_local.py # pgserver + uvicorn 本地一键
-  demo_http.py   # 同名改绑 / 限额 / 权衡 / 出错恢复 实测脚本（仅标准库）
+  serve_local.py     # pgserver + uvicorn 本地一键
+  demo_http.py       # 同名改绑 / 限额 / 权衡 / 出错恢复 实测脚本（仅标准库）
+  demo_corrections.py# 更正 + 按批号核验（含取数期间提交/同值/回滚/改回）实测脚本
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt
@@ -363,11 +488,23 @@ requirements.txt / requirements-dev.txt
    （演练数据量很小，结果等价；若要更逼真可改成每连接一个 worker 并发执行）。
 4. **绑定与批次记录仅存内存**：应用/容器重启后需要重新 PUT 绑定、批次历史清空；
    `deployments` 数据在 compose 的 `pgdata` 卷中持久化；预备语句依附于两条长连接，
-   应用重启后自然为空并会按需重新 PREPARE。
-5. **SQL 面向可信内网演练**：只做了「单条语句」校验，没有强制只读角色/白名单/
+   应用重启后自然为空并会按需重新 PREPARE，这说明 **重启后旧批号无法再核验**
+   （批次记录本身不在了）。更正流水与核验索引存在 PostgreSQL 里，重启后仍在。
+5. **核验只覆盖内置日期区间模板**：自定义 SQL、服务/版本/日期单条件模板、以及
+   起止日不在 2026 年的区间都标 `not_covered`，不参与更正重取判定（照发原结果）。
+   区间索引只建了 2026 年一年（线段树 365 天），扩到别的年份需要扩展索引。
+6. **核验索引按「部署日期」建树**：只反映 `deployed_at::date` 落在区间内的记录。
+   更正接口只改 `status`，不改 `deployed_at`，所以不存在「记录换了日期」导致的
+   索引漂移；如果以后要支持改部署时间，需要同时迁移叶子/祖先键。
+7. **更正只支持改 `status`**：接口按编号只更新状态字段；同值提交/回滚仍会写一条
+   流水（回滚那条 `committed=false`），便于审计，但都不推进核验时钟。
+8. **核验不重跑、不校验内容**：它只回答「取数后区间内是否有已提交状态变动」，
+   不重新计算行数，也不比较新旧状态值；因此 `needs_refetch` 是保守的信号
+   （改回原值也仍算变动），需要调用方自行重取。
+9. **SQL 面向可信内网演练**：只做了「单条语句」校验，没有强制只读角色/白名单/
    鉴权。生产化建议使用只读 DB 角色，并以 `EXPLAIN`/解析器禁止
-   INSERT/UPDATE/DELETE/DDL 与数据修改型 CTE。
-6. **排程器为精确枚举，上限 8**：超过 8 个查询需要换 DP/约束求解；接口层已强制
-   `max_length=8`。
-7. 没有配 CI workflow，也没有用真实浏览器点 Swagger UI（仅验证 `/docs` 200 与
-   OpenAPI 内容）。
+   INSERT/UPDATE/DELETE/DDL 与数据修改型 CTE；更正接口更应加鉴权。
+10. **排程器为精确枚举，上限 8**：超过 8 个查询需要换 DP/约束求解；接口层已强制
+    `max_length=8`。
+11. 没有配 CI workflow，也没有用真实浏览器点 Swagger UI（仅验证 `/docs` 200 与
+    OpenAPI 内容）。

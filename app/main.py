@@ -80,6 +80,19 @@ def root() -> dict:
             "connections": "GET /api/connections",
             "deployments": "GET /api/deployments",
             "batches": "GET /api/batches",
+            "correct_deployment_status": "POST /api/deployments/{deployment_id}/status",
+            "correction_ledger": "GET /api/deployments/corrections",
+            "verify_batch_by_id": "GET /api/batches/{batch_id}/verify",
+        },
+        "verification": {
+            "scope": (
+                "只核验原样使用内置 deployments_between_dates 模板、"
+                "起止日均在 2026 年（含两端）的查询"
+            ),
+            "probe_limit_per_query": 20,
+            "snapshot_isolation": "REPEATABLE READ, READ ONLY（整次核验同一已提交状态）",
+            "reruns_queries": False,
+            "reads_deployment_rows_or_ledger": False,
         },
         "constraints": {
             "postgresql_connections": state.settings.connection_count,
@@ -97,6 +110,7 @@ def health() -> dict:
     return {
         "status": "ok" if ok else "degraded",
         "seed_inserted": getattr(app.state, "seed_inserted", None),
+        "verification_index_rows": state.runtime.verification_indexed,
         "connections": [
             {
                 "slot": c["connection_slot"],

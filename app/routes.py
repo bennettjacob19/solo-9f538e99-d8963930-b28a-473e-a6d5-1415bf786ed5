@@ -8,7 +8,8 @@ from fastapi.responses import JSONResponse
 
 from . import state
 from .bindings import Binding, BindingNotFound, BindingValidationError
-from .models import BatchIn, BindingUpsert
+from .corrections import CorrectionNotFound, CorrectionUnavailable
+from .models import BatchIn, BindingUpsert, CorrectionBatchIn, CorrectionIn
 from .runtime import BatchBusy, BatchExecutionError, ResolvedQuery
 from .sqlnorm import map_params
 from .templates import TEMPLATES, list_templates
@@ -179,6 +180,7 @@ def list_deployments(
     version: str | None = Query(default=None),
     date: str | None = Query(default=None, description="YYYY-MM-DD"),
     environment: str | None = None,
+    status: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
     where: list[str] = []
@@ -195,6 +197,9 @@ def list_deployments(
     if environment:
         where.append("environment = %s")
         params.append(environment)
+    if status:
+        where.append("status = %s")
+        params.append(status)
 
     sql = (
         "SELECT id, service, version, environment, status, deployed_at, deployed_by "
@@ -366,3 +371,142 @@ def get_batch(batch_id: str) -> dict[str, Any]:
             status_code=404, detail={"code": "batch_not_found", "batch_id": batch_id}
         )
     return record
+
+
+# ---------------------------------------------------------------------------
+# Deployment status corrections (by deployment record id)
+# ---------------------------------------------------------------------------
+def _correction_response(body: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "deployment_id": body["deployment_id"],
+        "correction": body,
+        "batch_history_walked": False,
+        "prepare_budget_consumed": 0,
+        "batch_lock_taken": False,
+    }
+    if body["committed"] and body["effective"]:
+        out["message"] = (
+            "更正已提交：之后按批号核验时，覆盖该部署日期且基线早于本次更正的"
+            "查询只返回查询序号供重取；本次更正之前的批次回执不受影响。"
+        )
+    elif body["committed"]:
+        out["message"] = (
+            "同值提交：状态未变化，不推进核验时钟，也不触发任何重取。"
+        )
+    else:
+        out["message"] = (
+            "更正已回滚：部署状态、核验时钟与汇总索引均无变化（流水保留本次尝试）。"
+        )
+    return out
+
+
+@router.post(
+    "/deployments/{deployment_id}/status",
+    summary="更正一条部署记录的状态（提交 / 同值 / 回滚）",
+)
+def correct_deployment_status(
+    deployment_id: int, payload: CorrectionIn
+) -> dict[str, Any]:
+    try:
+        body = state.corrections.correct(
+            deployment_id,
+            payload.status,
+            commit=not payload.will_rollback(),
+            note=payload.note,
+        )
+    except CorrectionNotFound as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "deployment_not_found", "message": str(exc)},
+        ) from exc
+    except CorrectionUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "deployments_unavailable", "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_correction", "message": str(exc)},
+        ) from exc
+    return _correction_response(body)
+
+
+@router.post(
+    "/deployments/corrections",
+    summary="按部署记录编号批量提交状态更正（按给定顺序逐条提交）",
+)
+def correct_deployments_bulk(payload: CorrectionBatchIn) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for item in payload.corrections:
+        try:
+            body = state.corrections.correct(
+                item.deployment_id,
+                item.status,
+                commit=not item.will_rollback(),
+                note=item.note,
+            )
+        except CorrectionNotFound as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "deployment_not_found",
+                    "message": str(exc),
+                    "deployment_id": item.deployment_id,
+                },
+            ) from exc
+        except CorrectionUnavailable as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "deployments_unavailable", "message": str(exc)},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_correction", "message": str(exc)},
+            ) from exc
+        results.append(_correction_response(body))
+    return {
+        "count": len(results),
+        "corrections": results,
+        "batch_history_walked": False,
+        "prepare_budget_consumed": 0,
+        "batch_lock_taken": False,
+    }
+
+
+@router.get(
+    "/deployments/corrections",
+    summary="更正流水（可按部署记录编号过滤）",
+)
+def list_corrections(
+    deployment_id: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    try:
+        rows = state.corrections.list_corrections(
+            deployment_id=deployment_id, limit=limit
+        )
+    except CorrectionUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "deployments_unavailable", "message": str(exc)},
+        ) from exc
+    return {
+        "count": len(rows),
+        "corrections": rows,
+        "note": "流水只供人工审计；核验从不读取该表。",
+    }
+
+
+@router.get(
+    "/batches/{batch_id}/verify",
+    summary="按批号核验：只按快照与失效标记判断，不重跑查询",
+)
+def verify_batch(batch_id: str) -> dict[str, Any]:
+    record = state.runtime.store.get(batch_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404, detail={"code": "batch_not_found", "batch_id": batch_id}
+        )
+    return state.verifier.verify(record)

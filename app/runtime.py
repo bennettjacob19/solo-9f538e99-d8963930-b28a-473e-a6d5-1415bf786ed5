@@ -14,6 +14,7 @@ import psycopg
 from psycopg import sql as psql
 
 from .planner import PlanResult, PlannerQuery, StepPlan, plan_batch
+from .corrections import init_verification
 from .seed import seed_if_empty
 from .store import BatchStore
 
@@ -291,9 +292,23 @@ class ConnectionSlot:
                 )
                 exec_stmt = exec_stmt + psql.SQL("(") + literals + psql.SQL(")")
 
-            cursor = self.conn.execute(exec_stmt)
-            columns = [desc.name for desc in cursor.description] if cursor.description else []
-            raw_rows = cursor.fetchall() if cursor.description else []
+            # The real fetch runs inside a REPEATABLE READ snapshot so the
+            # verification clock value read in the same transaction is exactly
+            # the committed state this query saw.  REPEATABLE READ (not READ
+            # ONLY) is used because bindings may legitimately contain writes.
+            with self.conn.transaction():
+                self.conn.execute(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+                )
+                cursor = self.conn.execute(exec_stmt)
+                columns = (
+                    [desc.name for desc in cursor.description]
+                    if cursor.description
+                    else []
+                )
+                raw_rows = cursor.fetchall() if cursor.description else []
+                baseline_seq = self._verification_seq_locked()
+
             rows = [[json_safe(value) for value in row] for row in raw_rows]
             records = [dict(zip(columns, row)) for row in rows]
 
@@ -307,7 +322,24 @@ class ConnectionSlot:
                 "rows": rows,
                 "records": records,
                 "row_count": len(rows),
+                "fetch_baseline_seq": baseline_seq,
             }
+
+    def _verification_seq_locked(self) -> int | None:
+        """Committed verification clock value visible in this transaction.
+
+        Returns ``None`` when the verification schema is absent so verification
+        can refuse to guess a baseline instead of treating 0 as "nothing yet".
+        ``to_regclass`` never raises, so a missing table cannot abort the
+        fetch transaction.
+        """
+        exists = self.conn.execute(
+            "SELECT to_regclass('verify_clock') IS NOT NULL"
+        ).fetchone()
+        if not exists or not exists[0]:
+            return None
+        row = self.conn.execute("SELECT seq FROM verify_clock WHERE id = 1").fetchone()
+        return int(row[0]) if row else 0
 
 
 class BatchRuntime:
@@ -318,6 +350,7 @@ class BatchRuntime:
         self.batch_lock = threading.Lock()
         self.active_batch_id: str | None = None
         self.store = BatchStore()
+        self.verification_indexed: int | None = None
         self._lifecycle_lock = threading.RLock()
 
     # ---- lifecycle ----------------------------------------------------
@@ -342,6 +375,7 @@ class BatchRuntime:
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             if seed:
                 inserted = seed_if_empty(conn)
+            self.verification_indexed = init_verification(conn)
         for slot in self.slots:
             slot.connect_locked()
         return inserted
